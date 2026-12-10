@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Busca nas Curtidas</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:18px/1.4 system-ui,sans-serif;background:#0f0f0f;color:#fff}
+.w{max-width:860px;margin:auto;padding:0 12px}
+header{position:sticky;top:0;background:#0f0f0f;padding:12px 0;border-bottom:2px solid #555;z-index:1}
+h1{font-size:22px;margin:0 0 8px}
+a{color:#9cc9ff}
+input,select,button{font:inherit;border-radius:8px}
+input{width:100%;font-size:20px;padding:12px;border:2px solid #fff;background:#fff;color:#000}
+select,button{padding:10px 14px;border:1px solid #aaa;background:#222;color:#fff;cursor:pointer}
+button.p{background:#fff;color:#000;font-weight:700}
+button:disabled{opacity:.5;cursor:wait}
+.bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;font-size:16px}
+#status{margin:12px auto;font-weight:700}
+#status:empty{display:none}
+a.v{display:flex;gap:12px;padding:10px 0;color:#fff;text-decoration:none;border-bottom:1px solid #333}
+a.v:hover,a.v:focus{background:#262626}
+a.v img,.th{flex:0 0 128px;width:128px;height:72px;object-fit:cover;background:#333;border-radius:6px}
+.i{min-width:0;overflow-wrap:anywhere}
+.c{color:#ccc;font-size:16px;margin-top:4px}
+#mais{display:block;margin:16px auto}
+footer{margin:32px auto;font-size:15px;color:#ccc}
+</style>
+</head>
+<body>
+
+<header><div class="w">
+  <h1>Busca nas Curtidas</h1>
+  <div id="ferramentas" hidden>
+    <input id="q" type="search" placeholder="Título ou canal" autocomplete="off" aria-label="Pesquisar">
+    <div class="bar">
+      <span id="n" aria-live="polite"></span>
+      <select id="o" aria-label="Ordem">
+        <option value="r">Curtidos recentemente</option>
+        <option value="a">Curtidos há mais tempo</option>
+        <option value="t">Título (A a Z)</option>
+        <option value="c">Canal (A a Z)</option>
+      </select>
+    </div>
+    <div class="bar">
+      <button id="atualizar">Atualizar lista</button>
+      <button id="sair">Apagar dados e sair</button>
+    </div>
+  </div>
+</div></header>
+
+<main class="w">
+  <p id="status" role="status"></p>
+  <section id="inicio">
+    <p>Pesquise nos vídeos que você marcou com "Gostei" no YouTube.</p>
+    <p>A lista fica guardada somente neste navegador. O acesso é de leitura: a página consegue ver, sem alterar nada na sua conta.</p>
+    <p><button id="entrar" class="p" disabled>Entrar com o Google</button></p>
+    <p>Abra no Safari, Chrome, Edge ou Firefox. O Google bloqueia o login em navegadores internos de apps como Instagram.</p>
+  </section>
+  <div id="l"></div>
+  <button id="mais" hidden>Mostrar mais</button>
+</main>
+
+<footer class="w">
+  Este site usa os Serviços de API do YouTube. Ao usá-lo, você concorda com os
+  <a href="https://www.youtube.com/t/terms">Termos de Serviço do YouTube</a>.
+  <a href="privacy.html">Privacidade e termos de uso</a>.
+</footer>
+
+<script src="config.js"></script>
+<script>
+const ESCOPO = 'https://www.googleapis.com/auth/youtube.readonly';
+const API = 'https://www.googleapis.com/youtube/v3/';
+const CHAVE = 'curtidas-v1';
+const VALIDADE = 30 * 24 * 60 * 60 * 1000; // regra da API: 30 dias
+
+const $ = id => document.getElementById(id);
+const norm = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+let token = null, expira = 0, cliente = null, pendente = null;
+let videos = [], resultado = [], mostrados = 0;
+
+const aviso = t => { $('status').textContent = t; };
+
+/* ---------- armazenamento local ---------- */
+function ler() {
+  try {
+    const d = JSON.parse(localStorage.getItem(CHAVE));
+    if (d && Date.now() - d.quando < VALIDADE) return d;
+    localStorage.removeItem(CHAVE);
+  } catch (e) {}
+  return null;
+}
+function gravar(lista) {
+  try {
+    localStorage.setItem(CHAVE, JSON.stringify({ quando: Date.now(), lista }));
+    return true;
+  } catch (e) { return false; }
+}
+
+/* ---------- login ---------- */
+function prepararLogin() {
+  if (!window.CLIENT_ID || CLIENT_ID.startsWith('COLE')) {
+    aviso('Falta configurar o ID do cliente no arquivo config.js.');
+    return;
+  }
+  cliente = google.accounts.oauth2.initTokenClient({
+    client_id: CLIENT_ID,
+    scope: ESCOPO,
+    callback: r => {
+      if (r.error || !google.accounts.oauth2.hasGrantedAllScopes(r, ESCOPO)) {
+        aviso('A permissão de leitura é necessária para buscar suas curtidas.');
+        return;
+      }
+      token = r.access_token;
+      expira = Date.now() + (Number(r.expires_in) - 60) * 1000;
+      const acao = pendente; pendente = null;
+      if (acao) acao();
+    },
+    error_callback: () => aviso('A janela de login foi fechada ou bloqueada. Tente de novo.')
+  });
+  $('entrar').disabled = false;
+}
+
+// Precisa ser chamado direto de um clique, senão o navegador bloqueia a janela.
+function comToken(acao) {
+  if (token && Date.now() < expira) return acao();
+  if (!cliente) return aviso('O login do Google ainda está carregando ou foi bloqueado.');
+  pendente = acao;
+  cliente.requestAccessToken();
+}
+
+/* ---------- API do YouTube ---------- */
+async function api(caminho, params) {
+  const r = await fetch(API + caminho + '?' + new URLSearchParams(params), {
+    headers: { Authorization: 'Bearer ' + token }
+  });
+  if (!r.ok) {
+    const corpo = await r.json().catch(() => ({}));
+    const motivo = corpo.error?.errors?.[0]?.reason || r.status;
+    if (r.status === 401) token = null;
+    throw new Error(motivo);
+  }
+  return r.json();
+}
+
+async function baixar() {
+  $('entrar').disabled = $('atualizar').disabled = true;
+  try {
+    aviso('Procurando sua lista de curtidas...');
+    const canal = await api('channels', { part: 'contentDetails', mine: 'true' });
+    const id = canal.items?.[0]?.contentDetails?.relatedPlaylists?.likes || 'LL';
+    const lista = [];
+    let pagina = '';
+    do {
+      const p = { part: 'snippet', playlistId: id, maxResults: '50' };
+      if (pagina) p.pageToken = pagina;
+      const d = await api('playlistItems', p);
+      for (const { snippet: s } of d.items || []) {
+        // Vídeos apagados ou privados chegam sem o nome do canal.
+        if (!s.videoOwnerChannelTitle) continue;
+        lista.push([s.resourceId.videoId, s.title,
+                    s.videoOwnerChannelTitle.replace(/ - Topic$/, '')]);
+      }
+      pagina = d.nextPageToken;
+      aviso(lista.length.toLocaleString('pt-BR') + ' vídeos carregados...');
+    } while (pagina);
+    const salvo = gravar(lista);
+    abrir(lista);
+    aviso(salvo ? '' : 'Lista carregada, mas este navegador recusou guardá-la.');
+  } catch (e) {
+    const m = e.message;
+    aviso(m === 'quotaExceeded' ? 'O limite diário de consultas foi atingido. Tente amanhã.'
+        : m === '401' || m === 'authError' ? 'O login expirou. Toque no botão outra vez.'
+        : 'Falha ao carregar (' + m + '). Confira a conexão e tente de novo.');
+  } finally {
+    $('entrar').disabled = $('atualizar').disabled = false;
+  }
+}
+
+/* ---------- busca e exibição ---------- */
+function abrir(lista) {
+  videos = lista.map(([id, t, c], i) => ({ id, t, c, i, k: norm(t + ' ' + c) }));
+  $('inicio').hidden = true;
+  $('ferramentas').hidden = false;
+  pesquisar();
+}
+
+function el(tag, classe, texto) {
+  const e = document.createElement(tag);
+  if (classe) e.className = classe;
+  if (texto) e.textContent = texto;
+  return e;
+}
+
+function maisResultados() {
+  for (const v of resultado.slice(mostrados, mostrados + 100)) {
+    const a = el('a', 'v');
+    a.href = 'https://www.youtube.com/watch?v=' + encodeURIComponent(v.id);
+    a.target = '_blank';
+    a.rel = 'noopener';
+    const img = el('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.onerror = () => img.replaceWith(el('div', 'th'));
+    img.src = 'https://i.ytimg.com/vi/' + encodeURIComponent(v.id) + '/mqdefault.jpg';
+    const info = el('div', 'i');
+    info.append(el('div', '', v.t), el('div', 'c', v.c));
+    a.append(img, info);
+    $('l').append(a);
+  }
+  mostrados = Math.min(mostrados + 100, resultado.length);
+  $('mais').hidden = mostrados >= resultado.length;
+}
+
+function pesquisar() {
+  const palavras = norm($('q').value).split(/\s+/).filter(Boolean);
+  const ordem = $('o').value;
+  resultado = videos.filter(v => palavras.every(p => v.k.includes(p)));
+  if (ordem === 'a') resultado.reverse();
+  if (ordem === 't') resultado.sort((a, b) => a.t.localeCompare(b.t, 'pt'));
+  if (ordem === 'c') resultado.sort((a, b) => a.c.localeCompare(b.c, 'pt') || a.i - b.i);
+  $('n').textContent = resultado.length.toLocaleString('pt-BR') +
+    (resultado.length === 1 ? ' vídeo' : ' vídeos');
+  $('l').textContent = '';
+  mostrados = 0;
+  maisResultados();
+}
+
+function apagar() {
+  try { localStorage.removeItem(CHAVE); } catch (e) {}
+  if (token) google.accounts.oauth2.revoke(token, () => {});
+  token = null;
+  videos = []; resultado = [];
+  $('l').textContent = '';
+  $('q').value = '';
+  $('mais').hidden = $('ferramentas').hidden = true;
+  $('inicio').hidden = false;
+  aviso('Dados apagados deste navegador. Para conferir o acesso, abra myaccount.google.com/permissions.');
+}
+
+$('q').oninput = pesquisar;
+$('o').onchange = pesquisar;
+$('mais').onclick = maisResultados;
+$('entrar').onclick = () => comToken(baixar);
+$('atualizar').onclick = () => comToken(baixar);
+$('sair').onclick = apagar;
+
+const guardado = ler();
+if (guardado) abrir(guardado.lista);
+</script>
+<script src="https://accounts.google.com/gsi/client" async onload="prepararLogin()"
+        onerror="aviso('Seu navegador bloqueou o login do Google. Desative o bloqueador nesta página.')"></script>
+</body>
+</html>
